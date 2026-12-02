@@ -461,6 +461,8 @@ pm2 install pm2-logrotate
 
 ## Step 15: Domain + HTTPS
 
+> **No domain yet? Use the IP.** The Vercel site is HTTPS, so browsers block calls to a plain `http://<IP>` API (mixed content). Instead, use the free name `<IP-with-dashes>.sslip.io`: it always points to that IP and can get an HTTPS certificate. Example: Elastic IP `13.234.5.6` → `13-234-5-6.sslip.io`. Skip 15a, and use that name everywhere this guide says `api.yourcompany.com` (15b, 15c, Step 16, WhatsApp webhook). Switch to a real domain later by repeating 15a–16 with the new name.
+
 ### 15a. DNS record (at your domain provider)
 Domain provider → DNS settings for `yourcompany.com` → **Add record**:
 - Type: **A**

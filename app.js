@@ -6,9 +6,10 @@ const { initCronJobs } = require('./utils/cronJobs');
 
 const app = express();
 
-// Configure CORS
+// Configure CORS (tolerates spaces and a trailing "/" in ALLOWED_ORIGINS)
+const normalizeOrigin = (o) => o.trim().replace(/\/+$/, '');
 const allowedOrigins = process.env.ALLOWED_ORIGINS
-  ? process.env.ALLOWED_ORIGINS.split(',')
+  ? process.env.ALLOWED_ORIGINS.split(',').map(normalizeOrigin).filter(Boolean)
   : [
       'http://localhost:3000',
       'http://localhost:3001',
