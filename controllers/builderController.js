@@ -1,22 +1,25 @@
 const asyncHandler = require('express-async-handler');
-const Builder = require('../models/Builder');
+const { prisma } = require('../config/db');
+const { prepare } = require('../db/models');
+const { toApi, many } = require('../db/serialize');
+const { TENANT_NAME } = require('../db/includes');
 
 const getBuilders = asyncHandler(async (req, res) => {
-  const builders = await Builder.find().sort({ createdAt: -1 });
+  const builders = await prisma.builder.findMany({ include: { tenant: TENANT_NAME }, orderBy: { createdAt: 'desc' } });
   res.json({
     success: true,
     count: builders.length,
-    data: builders
+    data: many('Builder', builders)
   });
 });
 
 const getBuilder = asyncHandler(async (req, res) => {
-  const builder = await Builder.findById(req.params.id);
+  const builder = await prisma.builder.findUnique({ where: { id: req.params.id } });
 
   if (builder) {
     res.json({
       success: true,
-      data: builder
+      data: toApi('Builder', builder)
     });
   } else {
     res.status(404);
@@ -27,7 +30,7 @@ const getBuilder = asyncHandler(async (req, res) => {
 const createBuilder = asyncHandler(async (req, res) => {
   const { name, number, companyName, runningProjects, upcomingProjects, completedProjects, remarks } = req.body;
 
-  const builder = await Builder.create({
+  const data = prepare('Builder', {
     name,
     number,
     companyName,
@@ -36,30 +39,32 @@ const createBuilder = asyncHandler(async (req, res) => {
     completedProjects: completedProjects || [],
     remarks
   });
+  const builder = await prisma.builder.create({ data });
 
   res.status(201).json({
     success: true,
-    data: builder
+    data: toApi('Builder', builder)
   });
 });
 
 const updateBuilder = asyncHandler(async (req, res) => {
-  const builder = await Builder.findById(req.params.id);
+  const builder = await prisma.builder.findUnique({ where: { id: req.params.id } });
 
   if (builder) {
-    builder.name = req.body.name || builder.name;
-    builder.number = req.body.number || builder.number;
-    builder.companyName = req.body.companyName || builder.companyName;
-    builder.runningProjects = req.body.runningProjects !== undefined ? req.body.runningProjects : builder.runningProjects;
-    builder.upcomingProjects = req.body.upcomingProjects !== undefined ? req.body.upcomingProjects : builder.upcomingProjects;
-    builder.completedProjects = req.body.completedProjects !== undefined ? req.body.completedProjects : builder.completedProjects;
-    builder.remarks = req.body.remarks !== undefined ? req.body.remarks : builder.remarks;
+    const changes = {};
+    if (req.body.name) changes.name = req.body.name;
+    if (req.body.number) changes.number = req.body.number;
+    if (req.body.companyName) changes.companyName = req.body.companyName;
+    ['runningProjects', 'upcomingProjects', 'completedProjects', 'remarks'].forEach((f) => {
+      if (req.body[f] !== undefined) changes[f] = req.body[f];
+    });
 
-    const updatedBuilder = await builder.save();
+    const data = prepare('Builder', changes, { partial: true });
+    const updatedBuilder = await prisma.builder.update({ where: { id: builder.id }, data });
 
     res.json({
       success: true,
-      data: updatedBuilder
+      data: toApi('Builder', updatedBuilder)
     });
   } else {
     res.status(404);
@@ -68,10 +73,10 @@ const updateBuilder = asyncHandler(async (req, res) => {
 });
 
 const deleteBuilder = asyncHandler(async (req, res) => {
-  const builder = await Builder.findById(req.params.id);
+  const builder = await prisma.builder.findUnique({ where: { id: req.params.id }, select: { id: true } });
 
   if (builder) {
-    await builder.deleteOne();
+    await prisma.builder.delete({ where: { id: builder.id } });
     res.json({
       success: true,
       message: 'Builder removed'

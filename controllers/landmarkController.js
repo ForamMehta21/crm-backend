@@ -1,28 +1,30 @@
 const asyncHandler = require('express-async-handler');
-const Landmark = require('../models/Landmark');
+const { prisma } = require('../config/db');
+const { prepare } = require('../db/models');
+const { toApi, many } = require('../db/serialize');
 
 const getLandmarks = asyncHandler(async (req, res) => {
   const { city, area } = req.query;
-  const query = {};
-  
-  if (city) query.city = { $regex: city, $options: 'i' };
-  if (area) query.area = { $regex: area, $options: 'i' };
-  
-  const landmarks = await Landmark.find(query).sort({ createdAt: -1 });
+  const where = {};
+
+  if (city) where.city = { contains: String(city), mode: 'insensitive' };
+  if (area) where.area = { contains: String(area), mode: 'insensitive' };
+
+  const landmarks = await prisma.landmark.findMany({ where, orderBy: { createdAt: 'desc' } });
   res.json({
     success: true,
     count: landmarks.length,
-    data: landmarks
+    data: many('Landmark', landmarks)
   });
 });
 
 const getLandmarkById = asyncHandler(async (req, res) => {
-  const landmark = await Landmark.findById(req.params.id);
-  
+  const landmark = await prisma.landmark.findUnique({ where: { id: req.params.id } });
+
   if (landmark) {
     res.json({
       success: true,
-      data: landmark
+      data: toApi('Landmark', landmark)
     });
   } else {
     res.status(404);
@@ -32,34 +34,34 @@ const getLandmarkById = asyncHandler(async (req, res) => {
 
 const createLandmark = asyncHandler(async (req, res) => {
   const { name, city, area, description } = req.body;
-  
-  const landmark = await Landmark.create({
-    name,
-    city,
-    area,
-    description
+
+  const landmark = await prisma.landmark.create({
+    data: prepare('Landmark', { name, city, area, description })
   });
-  
+
   res.status(201).json({
     success: true,
-    data: landmark
+    data: toApi('Landmark', landmark)
   });
 });
 
 const updateLandmark = asyncHandler(async (req, res) => {
-  const landmark = await Landmark.findById(req.params.id);
-  
+  const landmark = await prisma.landmark.findUnique({ where: { id: req.params.id } });
+
   if (landmark) {
-    landmark.name = req.body.name || landmark.name;
-    landmark.city = req.body.city || landmark.city;
-    landmark.area = req.body.area || landmark.area;
-    landmark.description = req.body.description || landmark.description;
-    
-    const updatedLandmark = await landmark.save();
-    
+    const changes = {};
+    ['name', 'city', 'area', 'description'].forEach((f) => {
+      if (req.body[f]) changes[f] = req.body[f];
+    });
+
+    const updatedLandmark = await prisma.landmark.update({
+      where: { id: landmark.id },
+      data: prepare('Landmark', changes, { partial: true })
+    });
+
     res.json({
       success: true,
-      data: updatedLandmark
+      data: toApi('Landmark', updatedLandmark)
     });
   } else {
     res.status(404);
@@ -68,10 +70,10 @@ const updateLandmark = asyncHandler(async (req, res) => {
 });
 
 const deleteLandmark = asyncHandler(async (req, res) => {
-  const landmark = await Landmark.findById(req.params.id);
-  
+  const landmark = await prisma.landmark.findUnique({ where: { id: req.params.id }, select: { id: true } });
+
   if (landmark) {
-    await landmark.deleteOne();
+    await prisma.landmark.delete({ where: { id: landmark.id } });
     res.json({
       success: true,
       message: 'Landmark removed'

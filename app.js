@@ -1,13 +1,8 @@
+// The Express app. Started by server.js after configuration (and AWS secrets) are loaded.
 const express = require('express');
-const dotenv = require('dotenv');
-const connectDB = require('./config/db');
+const { connectDB, prisma } = require('./config/db');
 const { errorHandler, notFound } = require('./middleware/errorHandler');
 const { initCronJobs } = require('./utils/cronJobs');
-const mongoose = require('mongoose');
-dotenv.config();
-
-// Increase timeout for mongoose operations
-mongoose.set('bufferTimeoutMS', 30000);
 
 const app = express();
 
@@ -26,7 +21,7 @@ app.use((req, res, next) => {
   if (!origin || allowedOrigins.includes(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin || '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Tenant-Id');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
   }
   if (req.method === 'OPTIONS') {
@@ -42,6 +37,16 @@ app.get('/', (req, res) => {
   res.json({ message: 'Real Estate CRM API is running...' });
 });
 
+// Health check for deploys/monitoring: 200 only when the database answers.
+app.get('/api/health', async (req, res) => {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    res.json({ status: 'ok', db: 'up', commit: process.env.GIT_COMMIT || null });
+  } catch {
+    res.status(503).json({ status: 'error', db: 'down' });
+  }
+});
+
 app.use('/api/auth', require('./routes/authRoutes'));
 app.use('/api/users', require('./routes/userRoutes'));
 app.use('/api/property-types', require('./routes/propertyTypeRoutes'));
@@ -52,22 +57,32 @@ app.use('/api/builders', require('./routes/builderRoutes'));
 app.use('/api/investors', require('./routes/investorRoutes'));
 app.use('/api/whatsapp', require('./routes/whatsappRoutes'));
 app.use('/api/notifications', require('./routes/notificationRoutes'));
+app.use('/api/tenants', require('./routes/tenantRoutes'));
 
 app.use(notFound);
 app.use(errorHandler);
 
 const PORT = process.env.PORT || 5000;
 
-// Export app for testing
-module.exports = app;
-
 // Start server
 const startServer = async () => {
   await connectDB();
   initCronJobs();
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`Server running in ${process.env.NODE_ENV} mode on port ${PORT}`);
   });
+
+  // Close the database pool cleanly on restart/deploy (PM2 sends SIGINT, systemd/Docker SIGTERM)
+  const shutdown = (signal) => {
+    console.log(`${signal} received, shutting down...`);
+    server.close(async () => {
+      await prisma.$disconnect().catch(() => {});
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 10000).unref();
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 };
 
-startServer();
+module.exports = { app, startServer };

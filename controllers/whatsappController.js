@@ -1,15 +1,45 @@
 const asyncHandler = require('express-async-handler');
 const ExcelJS = require('exceljs');
-const WaTemplate = require('../models/WaTemplate');
-const WaCampaign = require('../models/WaCampaign');
-const WaMessageLog = require('../models/WaMessageLog');
-const WaOptOut = require('../models/WaOptOut');
+const { prisma, basePrisma } = require('../config/db');
+const { getTenantConfig, findTenantByWaPhoneNumberId, isKnownWebhookVerifyToken } = require('../services/tenantConfig');
+const { prepare } = require('../db/models');
+const { toApi, many } = require('../db/serialize');
+const { sel, ADMIN_NAME, ADMIN_NAME_EMAIL } = require('../db/includes');
 const metaWhatsappService = require('../services/metaWhatsappService');
 const waCampaignService = require('../services/waCampaignService');
 const { addCampaignJob } = require('../queues/waCampaignQueue');
 
+// Mongoose used to cast campaign filters to this shape:
+// { status: [String], propertyType: [String], budgetMin: Number, budgetMax: Number, assignedTo: ObjectId, dateFrom: Date, dateTo: Date }
+const normalizeFilters = (f = {}) => {
+  const arr = (v) => (Array.isArray(v) ? v : v === undefined || v === null || v === '' ? [] : [v]).map(String);
+  const num = (v) => (v === undefined || v === null || v === '' || Number.isNaN(Number(v)) ? undefined : Number(v));
+  const date = (v) => {
+    if (v === undefined || v === null || v === '') return undefined;
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+  };
+  const filters = { status: arr(f.status), propertyType: arr(f.propertyType) };
+  const extra = { budgetMin: num(f.budgetMin), budgetMax: num(f.budgetMax), dateFrom: date(f.dateFrom), dateTo: date(f.dateTo) };
+  Object.entries(extra).forEach(([k, v]) => { if (v !== undefined) filters[k] = v; });
+  const rawAssigned = f.assignedTo && typeof f.assignedTo === 'object' ? f.assignedTo._id : f.assignedTo;
+  const assignedTo = /^[0-9a-fA-F]{24}$/.test(String(rawAssigned || '')) ? String(rawAssigned).toLowerCase() : null;
+  return { filters, assignedTo };
+};
+
+// Business-specific actions need one business (the super admin picks it in the switcher)
+const requireTenant = (req, res) => {
+  if (!req.tenantId) {
+    res.status(400);
+    throw new Error('Select a business first (use the business switcher at the top).');
+  }
+  return req.tenantId;
+};
+
 const syncTemplates = asyncHandler(async (req, res) => {
-  const result = await metaWhatsappService.getTemplates();
+  const tenantId = requireTenant(req, res);
+  const { whatsapp } = await getTenantConfig(tenantId);
+  const result = await metaWhatsappService.getTemplates(whatsapp);
 
   if (!result.success) {
     res.status(502);
@@ -30,22 +60,32 @@ const syncTemplates = asyncHandler(async (req, res) => {
       }
     }
 
-    const updated = await WaTemplate.findOneAndUpdate(
-      { metaTemplateId: tpl.id },
-      {
-        metaTemplateId: tpl.id,
-        name: tpl.name,
-        language: tpl.language,
-        category: tpl.category,
-        status: tpl.status,
-        components: tpl.components || [],
-        variables: [...new Set(variables)],
-        syncedAt: new Date()
-      },
-      { upsert: true, new: true }
-    );
+    // Only the component fields the old schema kept
+    const components = (tpl.components || []).map((c) => {
+      const out = {};
+      ['type', 'format', 'text', 'example'].forEach((k) => {
+        if (c[k] !== undefined) out[k] = c[k];
+      });
+      return out;
+    });
 
-    synced.push(updated);
+    const fields = {
+      name: tpl.name,
+      language: tpl.language || 'en',
+      category: tpl.category,
+      status: tpl.status || 'PENDING',
+      components,
+      variables: [...new Set(variables)],
+      syncedAt: new Date()
+    };
+
+    const updated = await prisma.waTemplate.upsert({
+      where: { tenantId_metaTemplateId: { tenantId, metaTemplateId: String(tpl.id) } },
+      create: { metaTemplateId: String(tpl.id), ...fields },
+      update: fields
+    });
+
+    synced.push(toApi('WaTemplate', updated));
   }
 
   res.json({
@@ -56,8 +96,8 @@ const syncTemplates = asyncHandler(async (req, res) => {
 });
 
 const getTemplates = asyncHandler(async (req, res) => {
-  const templates = await WaTemplate.find({}).sort({ name: 1 });
-  res.json({ success: true, data: templates });
+  const templates = await prisma.waTemplate.findMany({ orderBy: [{ name: 'asc' }, { id: 'asc' }] });
+  res.json({ success: true, data: many('WaTemplate', templates) });
 });
 
 const createCampaign = asyncHandler(async (req, res) => {
@@ -68,7 +108,7 @@ const createCampaign = asyncHandler(async (req, res) => {
     throw new Error('Campaign name and template are required');
   }
 
-  const template = await WaTemplate.findById(templateId);
+  const template = await prisma.waTemplate.findUnique({ where: { id: String(templateId) } });
   if (!template) {
     res.status(404);
     throw new Error('Template not found');
@@ -79,24 +119,35 @@ const createCampaign = asyncHandler(async (req, res) => {
     throw new Error('Only APPROVED templates can be used for campaigns');
   }
 
-  const campaign = await WaCampaign.create({
-    name,
-    templateId,
-    variableMapping: variableMapping || {},
-    filters: filters || {},
-    scheduledAt: scheduledAt || null,
-    status: 'DRAFT',
-    createdBy: req.admin._id
+  const { filters: cleanFilters, assignedTo } = normalizeFilters(filters || {});
+  if (assignedTo) {
+    const user = await basePrisma.admin.findUnique({ where: { id: assignedTo }, select: { tenantId: true } });
+    if (!user || user.tenantId !== template.tenantId) {
+      res.status(400);
+      throw new Error('The "assigned to" filter must be a user of the same business');
+    }
+  }
+  const data = prepare('WaCampaign', { name, templateId, scheduledAt: scheduledAt || null, status: 'DRAFT' });
+
+  const campaign = await prisma.waCampaign.create({
+    data: {
+      ...data,
+      variableMapping: variableMapping && typeof variableMapping === 'object' ? variableMapping : {},
+      filters: cleanFilters,
+      filterAssignedToId: assignedTo,
+      createdById: req.admin.id
+    }
   });
 
-  res.status(201).json({ success: true, data: campaign });
+  res.status(201).json({ success: true, data: toApi('WaCampaign', campaign) });
 });
 
 const previewAudience = asyncHandler(async (req, res) => {
-  const campaign = await WaCampaign.findById(req.params.id);
-  const filters = campaign ? campaign.filters : req.body.filters || {};
+  const row = await prisma.waCampaign.findUnique({ where: { id: req.params.id } });
+  const filters = row ? toApi('WaCampaign', row).filters : req.body.filters || {};
+  const tenantId = row ? row.tenantId : requireTenant(req, res);
 
-  const leads = await waCampaignService.getEligibleLeads(filters);
+  const leads = await waCampaignService.getEligibleLeads(filters, tenantId);
 
   const sample = leads.slice(0, 5).map(l => ({
     _id: l._id,
@@ -116,7 +167,7 @@ const previewAudience = asyncHandler(async (req, res) => {
 });
 
 const sendCampaign = asyncHandler(async (req, res) => {
-  const campaign = await WaCampaign.findById(req.params.id);
+  const campaign = await prisma.waCampaign.findUnique({ where: { id: req.params.id } });
 
   if (!campaign) {
     res.status(404);
@@ -131,25 +182,28 @@ const sendCampaign = asyncHandler(async (req, res) => {
   const { scheduledAt } = req.body;
 
   if (scheduledAt && new Date(scheduledAt) > new Date()) {
-    campaign.status = 'SCHEDULED';
-    campaign.scheduledAt = scheduledAt;
-    await campaign.save();
-    await addCampaignJob(campaign._id.toString(), scheduledAt);
+    const updated = await prisma.waCampaign.update({
+      where: { id: campaign.id },
+      data: { status: 'SCHEDULED', scheduledAt: new Date(scheduledAt) }
+    });
+    await addCampaignJob(campaign.id, scheduledAt);
 
     res.json({
       success: true,
       message: 'Campaign scheduled successfully',
-      data: campaign
+      data: toApi('WaCampaign', updated)
     });
   } else {
-    campaign.status = 'RUNNING';
-    await campaign.save();
-    await addCampaignJob(campaign._id.toString(), null);
+    const updated = await prisma.waCampaign.update({
+      where: { id: campaign.id },
+      data: { status: 'RUNNING' }
+    });
+    await addCampaignJob(campaign.id, null);
 
     res.json({
       success: true,
       message: 'Campaign queued for immediate sending',
-      data: campaign
+      data: toApi('WaCampaign', updated)
     });
   }
 });
@@ -159,17 +213,17 @@ const getCampaigns = asyncHandler(async (req, res) => {
   const limit = parseInt(req.query.limit) || 20;
   const skip = (page - 1) * limit;
 
-  const total = await WaCampaign.countDocuments();
-  const campaigns = await WaCampaign.find({})
-    .populate('templateId', 'name category')
-    .populate('createdBy', 'name')
-    .sort({ createdAt: -1 })
-    .skip(skip)
-    .limit(limit);
+  const total = await prisma.waCampaign.count();
+  const campaigns = await prisma.waCampaign.findMany({
+    include: { template: { select: sel('name', 'category') }, createdBy: ADMIN_NAME },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    skip,
+    take: limit
+  });
 
   res.json({
     success: true,
-    data: campaigns,
+    data: many('WaCampaign', campaigns),
     page,
     pages: Math.ceil(total / limit),
     total
@@ -177,16 +231,17 @@ const getCampaigns = asyncHandler(async (req, res) => {
 });
 
 const getCampaignDetail = asyncHandler(async (req, res) => {
-  const campaign = await WaCampaign.findById(req.params.id)
-    .populate('templateId')
-    .populate('createdBy', 'name email');
+  const campaign = await prisma.waCampaign.findUnique({
+    where: { id: req.params.id },
+    include: { template: true, createdBy: ADMIN_NAME_EMAIL }
+  });
 
   if (!campaign) {
     res.status(404);
     throw new Error('Campaign not found');
   }
 
-  res.json({ success: true, data: campaign });
+  res.json({ success: true, data: toApi('WaCampaign', campaign) });
 });
 
 const getCampaignLogs = asyncHandler(async (req, res) => {
@@ -194,29 +249,34 @@ const getCampaignLogs = asyncHandler(async (req, res) => {
   const limit = parseInt(req.query.limit) || 20;
   const skip = (page - 1) * limit;
 
-  const filter = { campaignId: req.params.id };
+  const campaign = await prisma.waCampaign.findUnique({ where: { id: req.params.id }, select: { id: true } });
+  if (!campaign) {
+    res.status(404);
+    throw new Error('Campaign not found');
+  }
+
+  const where = { campaignId: campaign.id };
 
   if (req.query.status) {
-    filter.status = req.query.status;
+    where.status = String(req.query.status);
   }
 
   if (req.query.search) {
-    const searchRegex = new RegExp(req.query.search, 'i');
-    filter.$or = [
-      { phone: searchRegex }
-    ];
+    where.phone = { contains: String(req.query.search), mode: 'insensitive' };
   }
 
-  const total = await WaMessageLog.countDocuments(filter);
-  const logs = await WaMessageLog.find(filter)
-    .populate('leadId', 'fullName phoneNumber')
-    .sort({ createdAt: -1 })
-    .skip(skip)
-    .limit(limit);
+  const total = await prisma.waMessageLog.count({ where });
+  const logs = await prisma.waMessageLog.findMany({
+    where,
+    include: { lead: { select: sel('fullName', 'phoneNumber') } },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    skip,
+    take: limit
+  });
 
   res.json({
     success: true,
-    data: logs,
+    data: many('WaMessageLog', logs),
     page,
     pages: Math.ceil(total / limit),
     total
@@ -228,7 +288,8 @@ const handleWebhookVerify = asyncHandler(async (req, res) => {
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
-  if (mode === 'subscribe' && token === process.env.WA_WEBHOOK_VERIFY_TOKEN) {
+  // One webhook URL for all businesses: any business's verify token is accepted
+  if (mode === 'subscribe' && (await isKnownWebhookVerifyToken(token))) {
     console.log('[WA Webhook] Verification successful');
     res.status(200).send(challenge);
   } else {
@@ -270,23 +331,23 @@ const handleWebhookPost = asyncHandler(async (req, res) => {
             updateFields.failedReason = status.errors?.[0]?.title || 'Unknown error';
           }
 
-          if (Object.keys(updateFields).length > 0) {
-            const log = await WaMessageLog.findOneAndUpdate(
-              { metaMessageId },
-              updateFields,
-              { new: true }
-            );
+          if (Object.keys(updateFields).length > 0 && metaMessageId) {
+            const existing = await prisma.waMessageLog.findFirst({
+              where: { metaMessageId: String(metaMessageId) },
+              select: { id: true }
+            });
+            const log = existing
+              ? await prisma.waMessageLog.update({ where: { id: existing.id }, data: updateFields })
+              : null;
 
             if (log) {
-              const statField = newStatus === 'DELIVERED' ? 'stats.delivered'
-                : newStatus === 'READ' ? 'stats.read'
-                : newStatus === 'FAILED' ? 'stats.failed'
+              const statField = newStatus === 'DELIVERED' ? 'statsDelivered'
+                : newStatus === 'READ' ? 'statsRead'
+                : newStatus === 'FAILED' ? 'statsFailed'
                 : null;
 
               if (statField) {
-                await WaCampaign.findByIdAndUpdate(log.campaignId, {
-                  $inc: { [statField]: 1 }
-                });
+                await waCampaignService.bumpStat(log.campaignId, statField);
               }
             }
           }
@@ -294,34 +355,39 @@ const handleWebhookPost = asyncHandler(async (req, res) => {
       }
 
       if (value.messages) {
+        // Which business received the message (its WhatsApp phone number id)
+        const tenant = await findTenantByWaPhoneNumberId(value.metadata?.phone_number_id);
+        if (!tenant) {
+          console.warn(`[WA Webhook] Message for unknown phone number id ${value.metadata?.phone_number_id}; ignored`);
+          continue;
+        }
+
         for (const message of value.messages) {
-          const from = message.from;
+          const from = String(message.from);
           const msgBody = message.text?.body?.trim()?.toUpperCase();
 
           if (msgBody === 'STOP') {
-            await WaOptOut.findOneAndUpdate(
-              { phone: from },
-              {
-                phone: from,
-                reason: 'User sent STOP',
-                optedOutAt: new Date()
-              },
-              { upsert: true }
-            );
-            console.log(`[WA Webhook] Opt-out recorded for ${from}`);
+            const optOut = { reason: 'User sent STOP', optedOutAt: new Date() };
+            await prisma.waOptOut.upsert({
+              where: { tenantId_phone: { tenantId: tenant.id, phone: from } },
+              create: { tenantId: tenant.id, phone: from, ...optOut },
+              update: optOut
+            });
+            console.log(`[WA Webhook] Opt-out recorded for ${from} (${tenant.name})`);
           }
 
-          const log = await WaMessageLog.findOne({ phone: from, status: { $ne: 'FAILED' } })
-            .sort({ createdAt: -1 });
+          const log = await prisma.waMessageLog.findFirst({
+            where: { phone: from, status: { not: 'FAILED' }, campaign: { tenantId: tenant.id } },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }]
+          });
 
           if (log) {
-            log.status = 'REPLIED';
-            log.repliedAt = new Date();
-            await log.save();
-
-            await WaCampaign.findByIdAndUpdate(log.campaignId, {
-              $inc: { 'stats.replied': 1 }
+            await prisma.waMessageLog.update({
+              where: { id: log.id },
+              data: { status: 'REPLIED', repliedAt: new Date() }
             });
+
+            await waCampaignService.bumpStat(log.campaignId, 'statsReplied');
           }
         }
       }
@@ -332,17 +398,21 @@ const handleWebhookPost = asyncHandler(async (req, res) => {
 });
 
 const exportCampaignReport = asyncHandler(async (req, res) => {
-  const campaign = await WaCampaign.findById(req.params.id)
-    .populate('templateId', 'name');
+  const campaign = await prisma.waCampaign.findUnique({
+    where: { id: req.params.id },
+    include: { template: { select: sel('name') } }
+  });
 
   if (!campaign) {
     res.status(404);
     throw new Error('Campaign not found');
   }
 
-  const logs = await WaMessageLog.find({ campaignId: req.params.id })
-    .populate('leadId', 'fullName phoneNumber email')
-    .sort({ createdAt: 1 });
+  const logs = many('WaMessageLog', await prisma.waMessageLog.findMany({
+    where: { campaignId: campaign.id },
+    include: { lead: { select: sel('fullName', 'phoneNumber', 'email') } },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }]
+  }));
 
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet('Campaign Report');

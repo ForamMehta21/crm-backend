@@ -5,23 +5,18 @@
  * Usage (from backend/):  node scripts/fixLeadStatusTypo.js
  * Safe to run more than once.
  */
-const mongoose = require('mongoose');
-const connectDB = require('../config/db');
+require('dotenv').config();
+const { prisma } = require('../config/db');
 
 (async () => {
-  await connectDB();
-  if (mongoose.connection.readyState !== 1) {
-    console.error('Not connected to MongoDB. Check MONGODB_URI.');
-    process.exit(1);
-  }
-  const result = await mongoose.connection.collection('leads').updateMany(
-    { leadStatus: 'booed someware else' },
-    { $set: { leadStatus: 'booked somewhere else' } },
-  );
-  console.log(`Updated ${result.modifiedCount} lead(s).`);
-  await mongoose.disconnect();
-})().catch(async (err) => {
-  console.error(err);
-  await mongoose.disconnect();
-  process.exit(1);
-});
+  const result = await prisma.lead.updateMany({
+    where: { leadStatus: 'booed someware else' },
+    data: { leadStatus: 'booked somewhere else' },
+  });
+  console.log(`Updated ${result.count} lead(s).`);
+})()
+  .catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  })
+  .finally(() => prisma.$disconnect());

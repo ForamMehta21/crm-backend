@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
-const Lead = require('../models/Lead');
-const Admin = require('../models/Admin');
+const Lead = require('./models/Lead');
+const Admin = require('./models/Admin');
 require('dotenv').config();
 
 // Add the transcribed leads

@@ -1,9 +1,9 @@
 const asyncHandler = require('express-async-handler');
 const ExcelJS = require('exceljs');
-const Lead = require('../models/Lead');
-const PropertyType = require('../models/PropertyType');
-const PropertyCondition = require('../models/PropertyCondition');
-const Landmark = require('../models/Landmark');
+const { prisma } = require('../config/db');
+const { prepare } = require('../db/models');
+const { toApi } = require('../db/serialize');
+const { LEAD_BASIC } = require('../db/includes');
 
 const LEAD_TYPES = ['Buyer', 'Broker', 'Seller'];
 const PROPERTY_TYPES = ['Residential Rent', 'Residential Sell', 'Commercial Rent', 'Commercial Sell'];
@@ -12,12 +12,11 @@ const LEAD_STATUSES = ['New', 'Attempted 1', 'Attempted 2', 'Attempted 3', 'Foll
 const normalizeStatus = (s) => (s === 'booed someware else' ? 'booked somewhere else' : s);
 
 const exportLeads = asyncHandler(async (req, res) => {
-  const leads = await Lead.find()
-    .populate('propertyCategory', 'name')
-    .populate('propertyCondition', 'name')
-    .populate('landmark', 'name city area')
-    .populate('assignedTo', 'name email')
-    .sort({ createdAt: -1 });
+  const rows = await prisma.lead.findMany({
+    include: LEAD_BASIC,
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  });
+  const leads = rows.map((r) => toApi('Lead', r));
 
   const workbook = new ExcelJS.Workbook();
   const worksheet = workbook.addWorksheet('Leads');
@@ -202,9 +201,9 @@ const validateImport = asyncHandler(async (req, res) => {
     landmarks: new Set()
   };
 
-  const existingPropertyCategories = await PropertyType.find().select('name');
-  const existingPropertyConditions = await PropertyCondition.find().select('name');
-  const existingLandmarks = await Landmark.find().select('name');
+  const existingPropertyCategories = await prisma.propertyType.findMany({ select: { id: true, name: true } });
+  const existingPropertyConditions = await prisma.propertyCondition.findMany({ select: { id: true, name: true } });
+  const existingLandmarks = await prisma.landmark.findMany({ select: { id: true, name: true } });
 
   const propertyCategoryMap = new Map(existingPropertyCategories.map(p => [p.name.toLowerCase(), p]));
   const propertyConditionMap = new Map(existingPropertyConditions.map(p => [p.name.toLowerCase(), p]));
@@ -312,15 +311,21 @@ const importLeads = asyncHandler(async (req, res) => {
     throw new Error('No validated rows provided');
   }
 
-  const adminId = req.admin._id;
+  // Leads go to the current business; the super admin must pick one first
+  if (!req.tenantId) {
+    res.status(400);
+    throw new Error('Select a business first (use the business switcher at the top).');
+  }
+  // The importer becomes the assignee (the super admin is not a member of the business)
+  const adminId = req.admin.role === 'superadmin' ? null : req.admin.id;
 
-  const existingPropertyCategories = await PropertyType.find().select('name');
-  const existingPropertyConditions = await PropertyCondition.find().select('name');
-  const existingLandmarks = await Landmark.find().select('name city area');
+  const existingPropertyCategories = await prisma.propertyType.findMany({ select: { id: true, name: true } });
+  const existingPropertyConditions = await prisma.propertyCondition.findMany({ select: { id: true, name: true } });
+  const existingLandmarks = await prisma.landmark.findMany({ select: { id: true, name: true } });
 
-  const propertyCategoryMap = new Map(existingPropertyCategories.map(p => [p.name.toLowerCase(), p._id]));
-  const propertyConditionMap = new Map(existingPropertyConditions.map(p => [p.name.toLowerCase(), p._id]));
-  const landmarkMap = new Map(existingLandmarks.map(l => [l.name.toLowerCase(), l._id]));
+  const propertyCategoryMap = new Map(existingPropertyCategories.map(p => [p.name.toLowerCase(), p.id]));
+  const propertyConditionMap = new Map(existingPropertyConditions.map(p => [p.name.toLowerCase(), p.id]));
+  const landmarkMap = new Map(existingLandmarks.map(l => [l.name.toLowerCase(), l.id]));
 
   const newPropertyCategories = [];
   const newPropertyConditions = [];
@@ -330,11 +335,13 @@ const importLeads = asyncHandler(async (req, res) => {
     if (row.propertyCategory) {
       const categoryLower = row.propertyCategory.toLowerCase();
       if (!propertyCategoryMap.has(categoryLower)) {
-        const newCategory = await PropertyType.create({
-          name: row.propertyCategory,
-          description: `Auto-created from import`
+        const newCategory = await prisma.propertyType.create({
+          data: prepare('PropertyType', {
+            name: row.propertyCategory,
+            description: `Auto-created from import`
+          })
         });
-        propertyCategoryMap.set(categoryLower, newCategory._id);
+        propertyCategoryMap.set(categoryLower, newCategory.id);
         newPropertyCategories.push(row.propertyCategory);
       }
     }
@@ -342,11 +349,13 @@ const importLeads = asyncHandler(async (req, res) => {
     if (row.propertyCondition) {
       const conditionLower = row.propertyCondition.toLowerCase();
       if (!propertyConditionMap.has(conditionLower)) {
-        const newCondition = await PropertyCondition.create({
-          name: row.propertyCondition,
-          description: `Auto-created from import`
+        const newCondition = await prisma.propertyCondition.create({
+          data: prepare('PropertyCondition', {
+            name: row.propertyCondition,
+            description: `Auto-created from import`
+          })
         });
-        propertyConditionMap.set(conditionLower, newCondition._id);
+        propertyConditionMap.set(conditionLower, newCondition.id);
         newPropertyConditions.push(row.propertyCondition);
       }
     }
@@ -354,13 +363,15 @@ const importLeads = asyncHandler(async (req, res) => {
     if (row.landmark) {
       const landmarkLower = row.landmark.toLowerCase();
       if (!landmarkMap.has(landmarkLower)) {
-        const newLandmark = await Landmark.create({
-          name: row.landmark,
-          city: row.city || 'Unknown',
-          area: row.preferredLocation || 'Unknown',
-          description: `Auto-created from import`
+        const newLandmark = await prisma.landmark.create({
+          data: prepare('Landmark', {
+            name: row.landmark,
+            city: row.city || 'Unknown',
+            area: row.preferredLocation || 'Unknown',
+            description: `Auto-created from import`
+          })
         });
-        landmarkMap.set(landmarkLower, newLandmark._id);
+        landmarkMap.set(landmarkLower, newLandmark.id);
         newLandmarks.push(row.landmark);
       }
     }
@@ -372,8 +383,8 @@ const importLeads = asyncHandler(async (req, res) => {
       fullName: row.fullName,
       phoneNumber: row.phoneNumber,
       leadStatus: row.leadStatus || 'New',
-      assignedTo: adminId
     };
+    if (adminId) leadData.assignedTo = adminId;
 
     if (row.email) leadData.email = row.email;
     if (row.city) leadData.city = row.city;
@@ -396,12 +407,42 @@ const importLeads = asyncHandler(async (req, res) => {
     return leadData;
   });
 
-  const insertedLeads = await Lead.insertMany(leadsToInsert, { ordered: false });
+  // Like the old insertMany({ ordered: false }): rows that fail validation or whose phone
+  // number already exists are skipped, every other row is imported.
+  let importedCount = 0;
+  let skippedDuplicates = 0;
+  let skippedInvalid = 0;
+  for (const leadData of leadsToInsert) {
+    let prepared;
+    try {
+      prepared = prepare('Lead', leadData);
+    } catch (err) {
+      skippedInvalid++;
+      continue;
+    }
+    const { propertyCategory = [], ...fields } = prepared;
+    try {
+      await prisma.lead.create({
+        data: {
+          ...fields,
+          propertyCategories: {
+            create: [...new Set(propertyCategory)].map((propertyTypeId, position) => ({ propertyTypeId, position })),
+          },
+        },
+      });
+      importedCount++;
+    } catch (err) {
+      if (err.code === 'P2002') skippedDuplicates++;
+      else throw err;
+    }
+  }
 
   res.json({
     success: true,
     data: {
-      importedCount: insertedLeads.length,
+      importedCount,
+      skippedDuplicates,
+      skippedInvalid,
       newRecordsCreated: {
         propertyCategories: newPropertyCategories,
         propertyConditions: newPropertyConditions,

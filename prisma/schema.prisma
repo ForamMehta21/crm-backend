@@ -1,0 +1,404 @@
+// PostgreSQL schema for the Real Estate CRM (migrated from MongoDB/Mongoose).
+//
+// IDs: every primary key is a 24-char hex string. Rows migrated from MongoDB keep their
+// original ObjectId, so URLs, JWTs (they hold the admin id) and references keep working.
+// New rows get an ObjectId-style id from the gen_object_id() SQL function (see the init migration).
+//
+// Enum-like fields are TEXT and validated in the app (db/models.js), so legacy values
+// that were stored without validation in MongoDB can never block or lose a row.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// A business using the CRM (Goyam Consultancy, ...). Data of one tenant is invisible to the others;
+// only the super admin (Admin.role = 'superadmin', tenantId null) sees all tenants.
+// Property types, property conditions and landmarks are shared by all tenants.
+model Tenant {
+  id                   String   @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  name                 String   @unique
+  slug                 String   @unique
+  isActive             Boolean  @default(true) @map("is_active")
+  // WhatsApp Cloud API (per business). The token is stored encrypted (utils/secretBox.js).
+  waAccessToken        String?  @map("wa_access_token")
+  waPhoneNumberId      String?  @unique @map("wa_phone_number_id")
+  waBusinessAccountId  String?  @map("wa_business_account_id")
+  waWebhookVerifyToken String?  @map("wa_webhook_verify_token")
+  metaApiVersion       String?  @map("meta_api_version")
+  // Gmail sender for reminders (per business). The app password is stored encrypted.
+  gmailUser            String?  @map("gmail_user")
+  gmailAppPassword     String?  @map("gmail_app_password")
+  notifyEmail          String?  @map("notify_email")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  admins      Admin[]
+  leads       Lead[]
+  builders    Builder[]
+  investors   Investor[]
+  waTemplates WaTemplate[]
+  waCampaigns WaCampaign[]
+  waOptOuts   WaOptOut[]
+
+  @@map("tenants")
+}
+
+model Admin {
+  id        String   @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  tenantId  String?  @map("tenant_id") @db.VarChar(24)
+  email     String   @unique
+  password  String
+  role      String   @default("agent")
+  name      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  leadsAssigned        Lead[]         @relation("LeadAssignedTo")
+  leadsCreated         Lead[]         @relation("LeadCreatedBy")
+  comments             LeadComment[]
+  notifications        Notification[]
+  followUpPicksDone    FollowUpPick[]
+  campaignsCreated     WaCampaign[]   @relation("CampaignCreatedBy")
+  campaignsFilteredFor WaCampaign[]   @relation("CampaignFilterAssignedTo")
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId])
+  @@map("admins")
+}
+
+model PropertyType {
+  id          String   @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  name        String   @unique
+  description String?
+  category    String?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  leads LeadPropertyCategory[]
+
+  @@map("property_types")
+}
+
+model PropertyCondition {
+  id          String   @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  name        String   @unique
+  description String?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  leads Lead[]
+
+  @@map("property_conditions")
+}
+
+model Landmark {
+  id          String   @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  name        String
+  city        String
+  area        String
+  description String?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  leads Lead[]
+
+  @@map("landmarks")
+}
+
+model Lead {
+  id                  String    @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  tenantId            String    @map("tenant_id") @db.VarChar(24)
+  leadType            String?   @map("lead_type")
+  fullName            String?   @map("full_name")
+  phoneNumber         String    @map("phone_number")
+  email               String?
+  // Legacy field: some leads carry a city (Mongoose strict mode hid it); kept as a real column
+  city                String?
+  budget              Float?
+  ref                 String?
+  propertyType        String?   @map("property_type")
+  propertyConditionId String?   @map("property_condition_id") @db.VarChar(24)
+  preferredLocation   String?   @map("preferred_location")
+  landmarkId          String?   @map("landmark_id") @db.VarChar(24)
+  leadStatus          String?   @default("New") @map("lead_status")
+  assignedToId        String?   @map("assigned_to_id") @db.VarChar(24)
+  createdById         String?   @map("created_by_id") @db.VarChar(24)
+  remarks             String?
+  nextCallDate        DateTime? @map("next_call_date") @db.Timestamptz(3)
+  purposeOfBuying     String?   @map("purpose_of_buying")
+  propertyPreference  String?   @map("property_preference")
+  ageOfProperty       String?   @map("age_of_property")
+  timelineToBuy       String?   @map("timeline_to_buy")
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  propertyCondition  PropertyCondition?     @relation(fields: [propertyConditionId], references: [id], onDelete: SetNull)
+  landmark           Landmark?              @relation(fields: [landmarkId], references: [id], onDelete: SetNull)
+  assignedTo         Admin?                 @relation("LeadAssignedTo", fields: [assignedToId], references: [id], onDelete: SetNull)
+  createdBy          Admin?                 @relation("LeadCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  propertyCategories LeadPropertyCategory[]
+  comments           LeadComment[]
+  followUpPicks      FollowUpPick[]
+  notificationLinks  NotificationLead[]
+  waMessageLogs      WaMessageLog[]
+  waOptOuts          WaOptOut[]
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, phoneNumber])
+  @@index([createdAt])
+  @@index([leadStatus])
+  @@index([leadType])
+  @@index([assignedToId])
+  @@index([createdById])
+  @@index([nextCallDate])
+  @@index([ref])
+  @@map("leads")
+}
+
+// Lead.propertyCategory[] (multi-select), order kept in `position`
+model LeadPropertyCategory {
+  leadId         String @map("lead_id") @db.VarChar(24)
+  propertyTypeId String @map("property_type_id") @db.VarChar(24)
+  position       Int    @default(0)
+
+  lead         Lead         @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  propertyType PropertyType @relation(fields: [propertyTypeId], references: [id], onDelete: Cascade)
+
+  @@id([leadId, propertyTypeId])
+  @@index([propertyTypeId])
+  @@map("lead_property_categories")
+}
+
+// Lead.comments[] — keeps each comment's original Mongo _id
+model LeadComment {
+  id        String   @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  leadId    String   @map("lead_id") @db.VarChar(24)
+  text      String
+  addedById String?  @map("added_by_id") @db.VarChar(24)
+  addedAt   DateTime @default(now()) @map("added_at") @db.Timestamptz(3)
+  position  Int      @default(0)
+
+  lead    Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  addedBy Admin? @relation(fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@index([leadId, position])
+  @@map("lead_comments")
+}
+
+model Builder {
+  id                String   @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  tenantId          String   @map("tenant_id") @db.VarChar(24)
+  name              String
+  number            String
+  companyName       String   @map("company_name")
+  runningProjects   String[] @default([]) @map("running_projects")
+  upcomingProjects  String[] @default([]) @map("upcoming_projects")
+  completedProjects String[] @default([]) @map("completed_projects")
+  remarks           String?
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId])
+  @@map("builders")
+}
+
+model Investor {
+  id        String   @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  tenantId  String   @map("tenant_id") @db.VarChar(24)
+  name      String
+  number    String
+  details   String?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId])
+  @@map("investors")
+}
+
+model Notification {
+  id          String    @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  recipientId String    @map("recipient_id") @db.VarChar(24)
+  type        String
+  title       String
+  message     String    @default("")
+  dateKey     String    @map("date_key")
+  dedupeKey   String    @unique @map("dedupe_key")
+  read        Boolean   @default(false)
+  readAt      DateTime? @map("read_at") @db.Timestamptz(3)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  recipient Admin              @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  leads     NotificationLead[]
+
+  @@index([recipientId, createdAt(sort: Desc)])
+  @@index([recipientId, read])
+  @@index([createdAt])
+  @@map("notifications")
+}
+
+// Notification.leads[], order kept in `position`
+model NotificationLead {
+  notificationId String @map("notification_id") @db.VarChar(24)
+  leadId         String @map("lead_id") @db.VarChar(24)
+  position       Int    @default(0)
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  lead         Lead         @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  @@id([notificationId, leadId])
+  @@index([leadId])
+  @@map("notification_leads")
+}
+
+model FollowUpPick {
+  id        String    @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  leadId    String    @map("lead_id") @db.VarChar(24)
+  dateKey   String    @map("date_key")
+  done      Boolean   @default(false)
+  doneAt    DateTime? @map("done_at") @db.Timestamptz(3)
+  doneById  String?   @map("done_by_id") @db.VarChar(24)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  doneBy Admin? @relation(fields: [doneById], references: [id], onDelete: SetNull)
+
+  @@unique([leadId, dateKey])
+  @@index([dateKey])
+  @@map("follow_up_picks")
+}
+
+model JobRun {
+  id        String   @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  job       String
+  key       String
+  status    String   @default("running")
+  summary   Json?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([job, key])
+  @@map("job_runs")
+}
+
+model WaTemplate {
+  id             String   @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  tenantId       String   @map("tenant_id") @db.VarChar(24)
+  metaTemplateId String   @map("meta_template_id")
+  name           String
+  language       String   @default("en")
+  category       String
+  status         String   @default("PENDING")
+  components     Json     @default("[]")
+  variables      String[] @default([])
+  syncedAt       DateTime @default(now()) @map("synced_at") @db.Timestamptz(3)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  campaigns WaCampaign[]
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, metaTemplateId])
+  @@map("wa_templates")
+}
+
+model WaCampaign {
+  id                 String    @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  tenantId           String    @map("tenant_id") @db.VarChar(24)
+  name               String
+  templateId         String?   @map("template_id") @db.VarChar(24)
+  variableMapping    Json      @default("{}") @map("variable_mapping")
+  // { status: [], propertyType: [], budgetMin, budgetMax, dateFrom, dateTo }
+  filters            Json      @default("{}")
+  filterAssignedToId String?   @map("filter_assigned_to_id") @db.VarChar(24)
+  scheduledAt        DateTime? @map("scheduled_at") @db.Timestamptz(3)
+  status             String    @default("DRAFT")
+  statsTotal         Int       @default(0) @map("stats_total")
+  statsSent          Int       @default(0) @map("stats_sent")
+  statsDelivered     Int       @default(0) @map("stats_delivered")
+  statsRead          Int       @default(0) @map("stats_read")
+  statsFailed        Int       @default(0) @map("stats_failed")
+  statsReplied       Int       @default(0) @map("stats_replied")
+  createdById        String?   @map("created_by_id") @db.VarChar(24)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  template         WaTemplate?    @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  filterAssignedTo Admin?         @relation("CampaignFilterAssignedTo", fields: [filterAssignedToId], references: [id], onDelete: SetNull)
+  createdBy        Admin?         @relation("CampaignCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  messageLogs      WaMessageLog[]
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId])
+  @@index([createdAt])
+  @@map("wa_campaigns")
+}
+
+model WaMessageLog {
+  id              String    @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  campaignId      String    @map("campaign_id") @db.VarChar(24)
+  leadId          String?   @map("lead_id") @db.VarChar(24)
+  phone           String
+  renderedMessage String?   @map("rendered_message")
+  metaMessageId   String?   @map("meta_message_id")
+  status          String    @default("PENDING")
+  failedReason    String?   @map("failed_reason")
+  sentAt          DateTime? @map("sent_at") @db.Timestamptz(3)
+  deliveredAt     DateTime? @map("delivered_at") @db.Timestamptz(3)
+  readAt          DateTime? @map("read_at") @db.Timestamptz(3)
+  repliedAt       DateTime? @map("replied_at") @db.Timestamptz(3)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  campaign WaCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  lead     Lead?      @relation(fields: [leadId], references: [id], onDelete: SetNull)
+
+  @@index([campaignId])
+  @@index([metaMessageId])
+  @@index([phone, createdAt(sort: Desc)])
+  @@map("wa_message_logs")
+}
+
+model WaOptOut {
+  id         String   @id @default(dbgenerated("gen_object_id()")) @db.VarChar(24)
+  tenantId   String   @map("tenant_id") @db.VarChar(24)
+  phone      String
+  leadId     String?  @map("lead_id") @db.VarChar(24)
+  reason     String   @default("User sent STOP")
+  optedOutAt DateTime @default(now()) @map("opted_out_at") @db.Timestamptz(3)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  lead Lead? @relation(fields: [leadId], references: [id], onDelete: SetNull)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, phone])
+  @@map("wa_opt_outs")
+}
+
+// Every original MongoDB document, stored untouched. Guarantees nothing is lost even if a
+// field was not mapped to a column (e.g. legacy fields Mongoose strict mode hid).
+model MongoArchive {
+  collection String
+  mongoId    String   @map("mongo_id")
+  doc        Json
+  importedAt DateTime @default(now()) @map("imported_at") @db.Timestamptz(3)
+
+  @@id([collection, mongoId])
+  @@map("mongo_archive")
+}

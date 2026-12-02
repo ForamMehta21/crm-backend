@@ -1,35 +1,46 @@
 const axios = require('axios');
 
-const META_API_VERSION = process.env.META_API_VERSION || 'v18.0';
-const WA_PHONE_NUMBER_ID = process.env.WA_PHONE_NUMBER_ID;
-const WA_ACCESS_TOKEN = process.env.WA_ACCESS_TOKEN;
-const WA_BUSINESS_ACCOUNT_ID = process.env.WA_BUSINESS_ACCOUNT_ID;
+/**
+ * WhatsApp Cloud API calls for one business.
+ * `wa` = the business's WhatsApp settings from services/tenantConfig.js:
+ *   { accessToken, phoneNumberId, businessAccountId, apiVersion }
+ */
+const metaApi = (wa) => {
+  const api = axios.create({
+    baseURL: `https://graph.facebook.com/${wa.apiVersion || 'v18.0'}`,
+    headers: {
+      Authorization: `Bearer ${wa.accessToken}`,
+      'Content-Type': 'application/json'
+    }
+  });
 
-const metaApi = axios.create({
-  baseURL: `https://graph.facebook.com/${META_API_VERSION}`,
-  headers: {
-    Authorization: `Bearer ${WA_ACCESS_TOKEN}`,
-    'Content-Type': 'application/json'
-  }
-});
+  api.interceptors.request.use((config) => {
+    console.log(`[META API] ${config.method.toUpperCase()} ${config.url}`);
+    return config;
+  });
 
-metaApi.interceptors.request.use((config) => {
-  console.log(`[META API] ${config.method.toUpperCase()} ${config.url}`);
-  return config;
-});
+  api.interceptors.response.use(
+    (response) => {
+      console.log(`[META API] Response ${response.status}:`, JSON.stringify(response.data).slice(0, 200));
+      return response;
+    },
+    (error) => {
+      console.error(`[META API] Error:`, error.response?.data || error.message);
+      throw error;
+    }
+  );
+  return api;
+};
 
-metaApi.interceptors.response.use(
-  (response) => {
-    console.log(`[META API] Response ${response.status}:`, JSON.stringify(response.data).slice(0, 200));
-    return response;
-  },
-  (error) => {
-    console.error(`[META API] Error:`, error.response?.data || error.message);
-    throw error;
-  }
-);
+const notConfigured = (wa, needed) => {
+  const missing = needed.filter((k) => !wa || !wa[k]);
+  return missing.length ? `WhatsApp is not configured for this business (missing ${missing.join(', ')})` : null;
+};
 
-const sendTemplateMessage = async (phone, templateName, language, components) => {
+const sendTemplateMessage = async (wa, phone, templateName, language, components) => {
+  const problem = notConfigured(wa, ['accessToken', 'phoneNumberId']);
+  if (problem) return { success: false, error: problem, errorCode: null };
+
   try {
     const payload = {
       messaging_product: 'whatsapp',
@@ -42,7 +53,7 @@ const sendTemplateMessage = async (phone, templateName, language, components) =>
       }
     };
 
-    const response = await metaApi.post(`/${WA_PHONE_NUMBER_ID}/messages`, payload);
+    const response = await metaApi(wa).post(`/${wa.phoneNumberId}/messages`, payload);
     return {
       success: true,
       messageId: response.data.messages?.[0]?.id || null,
@@ -57,9 +68,12 @@ const sendTemplateMessage = async (phone, templateName, language, components) =>
   }
 };
 
-const getTemplates = async () => {
+const getTemplates = async (wa) => {
+  const problem = notConfigured(wa, ['accessToken', 'businessAccountId']);
+  if (problem) return { success: false, error: problem };
+
   try {
-    const response = await metaApi.get(`/${WA_BUSINESS_ACCOUNT_ID}/message_templates`, {
+    const response = await metaApi(wa).get(`/${wa.businessAccountId}/message_templates`, {
       params: { limit: 100 }
     });
     return {

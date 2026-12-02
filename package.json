@@ -6,10 +6,18 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
-    "seed": "node scripts/seedAdmin.js"
+    "seed": "node scripts/with-secrets.js node scripts/seedAdmin.js",
+    "seed:superadmin": "node scripts/with-secrets.js node scripts/seedSuperAdmin.js",
+    "postinstall": "prisma generate",
+    "db:migrate": "node scripts/with-secrets.js prisma migrate deploy",
+    "db:migrate:dev": "prisma migrate dev",
+    "db:studio": "node scripts/with-secrets.js prisma studio",
+    "data:audit": "node scripts/with-secrets.js node scripts/pg/migrateMongoToPg.js --dry-run",
+    "data:migrate": "node scripts/with-secrets.js node scripts/pg/migrateMongoToPg.js",
+    "data:verify": "node scripts/with-secrets.js node scripts/pg/verifyMigration.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=24"
   },
   "keywords": [
     "real-estate",
@@ -19,6 +27,8 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@aws-sdk/client-secrets-manager": "^3.1171.0",
+    "@prisma/client": "6.19.3",
     "axios": "^1.6.5",
     "bcryptjs": "^2.4.3",
     "bull": "^4.12.2",
@@ -29,12 +39,14 @@
     "express-async-handler": "^1.2.0",
     "joi": "^17.11.0",
     "jsonwebtoken": "^9.0.2",
+    "mongodb": "^6.22.0",
     "mongoose": "^8.0.3",
     "multer": "^2.0.2",
     "node-cron": "^4.2.1",
-    "nodemailer": "^8.0.7"
+    "nodemailer": "^8.0.7",
+    "prisma": "6.19.3"
   },
   "devDependencies": {
-    "nodemon": "^3.1.11"
+    "nodemon": "^3.1.14"
   }
 }
