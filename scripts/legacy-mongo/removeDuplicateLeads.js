@@ -7,7 +7,7 @@
 
 require('dotenv').config();
 const mongoose = require('mongoose');
-const Lead = require('../models/Lead');
+const Lead = require('./models/Lead');
 
 const run = async () => {
   await mongoose.connect(process.env.MONGODB_URI);

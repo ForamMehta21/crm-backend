@@ -1,16 +1,14 @@
 const nodemailer = require('nodemailer');
 const { formatDateIST, formatTimeIST, isMidnightIST } = require('./dateIST');
 
-const createTransporter = () =>
+// `mail` is the business's Gmail settings (services/tenantConfig.js): { user, pass, fromName }
+const createTransporter = (mail) =>
   nodemailer.createTransport({
     service: 'gmail',
-    auth: {
-      user: process.env.GMAIL_USER,
-      pass: process.env.GMAIL_APP_PASSWORD,
-    },
+    auth: { user: mail.user, pass: mail.pass },
   });
 
-const isEmailConfigured = () => Boolean(process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD);
+const isEmailConfigured = (mail) => Boolean(mail && mail.user && mail.pass);
 
 const esc = (value) =>
   String(value ?? '')
@@ -65,7 +63,7 @@ const leadTable = (leads, { showCallTime }) => {
     </table>`;
 };
 
-const wrap = (title, subtitle, body) => `
+const wrap = (title, subtitle, body, brand = 'Real Estate CRM') => `
   <div style="font-family:Arial,sans-serif;max-width:860px;margin:0 auto;padding:24px;background:#ffffff">
     <div style="background:linear-gradient(135deg,#1e40af,#3b82f6);padding:20px 24px;border-radius:8px 8px 0 0">
       <h2 style="color:#ffffff;margin:0;font-size:22px">${title}</h2>
@@ -74,14 +72,14 @@ const wrap = (title, subtitle, body) => `
     <div style="border:1px solid #e5e7eb;border-top:none;padding:20px 24px;border-radius:0 0 8px 8px">
       ${body}
       <p style="color:#9ca3af;margin-top:24px;font-size:12px;text-align:center">
-        This is an automated reminder from <strong>Real Estate CRM</strong>. Do not reply to this email.
+        This is an automated reminder from <strong>${esc(brand)}</strong>. Do not reply to this email.
       </p>
     </div>
   </div>`;
 
-const send = async ({ to, subject, html }) => {
-  if (!isEmailConfigured()) {
-    console.log('[EmailService] GMAIL_USER / GMAIL_APP_PASSWORD not set — skipping email');
+const send = async ({ to, subject, html, mail }) => {
+  if (!isEmailConfigured(mail)) {
+    console.log(`[EmailService] Gmail not configured for ${mail?.fromName || 'this business'} — skipping email`);
     return false;
   }
   const recipients = (Array.isArray(to) ? to : [to]).filter(Boolean);
@@ -89,8 +87,8 @@ const send = async ({ to, subject, html }) => {
     console.log('[EmailService] No recipients — skipping email');
     return false;
   }
-  await createTransporter().sendMail({
-    from: `"Real Estate CRM" <${process.env.GMAIL_USER}>`,
+  await createTransporter(mail).sendMail({
+    from: `"${String(mail.fromName || 'Real Estate CRM').replace(/"/g, '')}" <${mail.user}>`,
     to: recipients.join(', '),
     subject,
     html,
@@ -100,7 +98,7 @@ const send = async ({ to, subject, html }) => {
 };
 
 // Morning digest: the 5 random follow-ups plus today's scheduled calls
-const sendDailyDigestEmail = async ({ to, followUps, calls }) => {
+const sendDailyDigestEmail = async ({ to, followUps, calls, mail }) => {
   if (followUps.length === 0 && calls.length === 0) {
     console.log('[EmailService] Nothing to send in the daily digest — skipping email');
     return false;
@@ -124,21 +122,23 @@ const sendDailyDigestEmail = async ({ to, followUps, calls }) => {
 
   return send({
     to,
+    mail,
     subject: `🎯 Today: ${parts.join(' + ')} — ${today}`,
-    html: wrap('Your follow-ups for today', today, followUpSection + callSection),
+    html: wrap('Your follow-ups for today', today, followUpSection + callSection, mail?.fromName),
   });
 };
 
 // Sent about 15 minutes before a scheduled call
-const sendCallReminderEmail = async ({ to, lead }) => {
+const sendCallReminderEmail = async ({ to, lead, mail }) => {
   const time = callTime(lead);
   const body = `
     <p style="color:#374151;margin-top:0">You have a call with <strong>${leadLink(lead)}</strong> at <strong>${esc(time)}</strong>.</p>
     ${leadTable([lead], { showCallTime: true })}`;
   return send({
     to,
+    mail,
     subject: `⏰ Call at ${time}: ${lead.fullName || lead.phoneNumber}`,
-    html: wrap('Upcoming call', formatDateIST(lead.nextCallDate), body),
+    html: wrap('Upcoming call', formatDateIST(lead.nextCallDate), body, mail?.fromName),
   });
 };
 

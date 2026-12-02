@@ -1,22 +1,24 @@
 const asyncHandler = require('express-async-handler');
-const PropertyCondition = require('../models/PropertyCondition');
+const { prisma } = require('../config/db');
+const { prepare } = require('../db/models');
+const { toApi, many } = require('../db/serialize');
 
 const getPropertyConditions = asyncHandler(async (req, res) => {
-  const propertyConditions = await PropertyCondition.find({}).sort({ createdAt: -1 });
+  const propertyConditions = await prisma.propertyCondition.findMany({ orderBy: { createdAt: 'desc' } });
   res.json({
     success: true,
     count: propertyConditions.length,
-    data: propertyConditions
+    data: many('PropertyCondition', propertyConditions)
   });
 });
 
 const getPropertyConditionById = asyncHandler(async (req, res) => {
-  const propertyCondition = await PropertyCondition.findById(req.params.id);
-  
+  const propertyCondition = await prisma.propertyCondition.findUnique({ where: { id: req.params.id } });
+
   if (propertyCondition) {
     res.json({
       success: true,
-      data: propertyCondition
+      data: toApi('PropertyCondition', propertyCondition)
     });
   } else {
     res.status(404);
@@ -26,37 +28,39 @@ const getPropertyConditionById = asyncHandler(async (req, res) => {
 
 const createPropertyCondition = asyncHandler(async (req, res) => {
   const { name, description } = req.body;
-  
-  const propertyConditionExists = await PropertyCondition.findOne({ name });
-  
+
+  const data = prepare('PropertyCondition', { name, description });
+  const propertyConditionExists = await prisma.propertyCondition.findUnique({ where: { name: data.name } });
+
   if (propertyConditionExists) {
     res.status(400);
     throw new Error('Property condition already exists');
   }
-  
-  const propertyCondition = await PropertyCondition.create({
-    name,
-    description
-  });
-  
+
+  const propertyCondition = await prisma.propertyCondition.create({ data });
+
   res.status(201).json({
     success: true,
-    data: propertyCondition
+    data: toApi('PropertyCondition', propertyCondition)
   });
 });
 
 const updatePropertyCondition = asyncHandler(async (req, res) => {
-  const propertyCondition = await PropertyCondition.findById(req.params.id);
-  
+  const propertyCondition = await prisma.propertyCondition.findUnique({ where: { id: req.params.id } });
+
   if (propertyCondition) {
-    propertyCondition.name = req.body.name || propertyCondition.name;
-    propertyCondition.description = req.body.description || propertyCondition.description;
-    
-    const updatedPropertyCondition = await propertyCondition.save();
-    
+    const changes = {};
+    if (req.body.name) changes.name = req.body.name;
+    if (req.body.description) changes.description = req.body.description;
+
+    const updatedPropertyCondition = await prisma.propertyCondition.update({
+      where: { id: propertyCondition.id },
+      data: prepare('PropertyCondition', changes, { partial: true })
+    });
+
     res.json({
       success: true,
-      data: updatedPropertyCondition
+      data: toApi('PropertyCondition', updatedPropertyCondition)
     });
   } else {
     res.status(404);
@@ -65,10 +69,11 @@ const updatePropertyCondition = asyncHandler(async (req, res) => {
 });
 
 const deletePropertyCondition = asyncHandler(async (req, res) => {
-  const propertyCondition = await PropertyCondition.findById(req.params.id);
-  
+  const propertyCondition = await prisma.propertyCondition.findUnique({ where: { id: req.params.id }, select: { id: true } });
+
   if (propertyCondition) {
-    await propertyCondition.deleteOne();
+    // Leads that used this condition keep existing; their condition becomes empty
+    await prisma.propertyCondition.delete({ where: { id: propertyCondition.id } });
     res.json({
       success: true,
       message: 'Property condition removed'

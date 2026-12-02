@@ -1,22 +1,25 @@
 const asyncHandler = require('express-async-handler');
-const Investor = require('../models/Investor');
+const { prisma } = require('../config/db');
+const { prepare } = require('../db/models');
+const { toApi, many } = require('../db/serialize');
+const { TENANT_NAME } = require('../db/includes');
 
 const getInvestors = asyncHandler(async (req, res) => {
-  const investors = await Investor.find().sort({ createdAt: -1 });
+  const investors = await prisma.investor.findMany({ include: { tenant: TENANT_NAME }, orderBy: { createdAt: 'desc' } });
   res.json({
     success: true,
     count: investors.length,
-    data: investors
+    data: many('Investor', investors)
   });
 });
 
 const getInvestor = asyncHandler(async (req, res) => {
-  const investor = await Investor.findById(req.params.id);
+  const investor = await prisma.investor.findUnique({ where: { id: req.params.id } });
 
   if (investor) {
     res.json({
       success: true,
-      data: investor
+      data: toApi('Investor', investor)
     });
   } else {
     res.status(404);
@@ -27,31 +30,33 @@ const getInvestor = asyncHandler(async (req, res) => {
 const createInvestor = asyncHandler(async (req, res) => {
   const { name, number, details } = req.body;
 
-  const investor = await Investor.create({
-    name,
-    number,
-    details
+  const investor = await prisma.investor.create({
+    data: prepare('Investor', { name, number, details })
   });
 
   res.status(201).json({
     success: true,
-    data: investor
+    data: toApi('Investor', investor)
   });
 });
 
 const updateInvestor = asyncHandler(async (req, res) => {
-  const investor = await Investor.findById(req.params.id);
+  const investor = await prisma.investor.findUnique({ where: { id: req.params.id } });
 
   if (investor) {
-    investor.name = req.body.name || investor.name;
-    investor.number = req.body.number || investor.number;
-    investor.details = req.body.details !== undefined ? req.body.details : investor.details;
+    const changes = {};
+    if (req.body.name) changes.name = req.body.name;
+    if (req.body.number) changes.number = req.body.number;
+    if (req.body.details !== undefined) changes.details = req.body.details;
 
-    const updatedInvestor = await investor.save();
+    const updatedInvestor = await prisma.investor.update({
+      where: { id: investor.id },
+      data: prepare('Investor', changes, { partial: true })
+    });
 
     res.json({
       success: true,
-      data: updatedInvestor
+      data: toApi('Investor', updatedInvestor)
     });
   } else {
     res.status(404);
@@ -60,10 +65,10 @@ const updateInvestor = asyncHandler(async (req, res) => {
 });
 
 const deleteInvestor = asyncHandler(async (req, res) => {
-  const investor = await Investor.findById(req.params.id);
+  const investor = await prisma.investor.findUnique({ where: { id: req.params.id }, select: { id: true } });
 
   if (investor) {
-    await investor.deleteOne();
+    await prisma.investor.delete({ where: { id: investor.id } });
     res.json({
       success: true,
       message: 'Investor removed'

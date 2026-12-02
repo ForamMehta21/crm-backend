@@ -1,24 +1,26 @@
 const asyncHandler = require('express-async-handler');
-const PropertyType = require('../models/PropertyType');
+const { prisma } = require('../config/db');
+const { prepare } = require('../db/models');
+const { toApi, many } = require('../db/serialize');
 
 const getPropertyTypes = asyncHandler(async (req, res) => {
   const { category } = req.query;
-  const query = category ? { category } : {};
-  const propertyTypes = await PropertyType.find(query).sort({ createdAt: -1 });
+  const where = category ? { category: String(category) } : {};
+  const propertyTypes = await prisma.propertyType.findMany({ where, orderBy: { createdAt: 'desc' } });
   res.json({
     success: true,
     count: propertyTypes.length,
-    data: propertyTypes
+    data: many('PropertyType', propertyTypes)
   });
 });
 
 const getPropertyTypeById = asyncHandler(async (req, res) => {
-  const propertyType = await PropertyType.findById(req.params.id);
-  
+  const propertyType = await prisma.propertyType.findUnique({ where: { id: req.params.id } });
+
   if (propertyType) {
     res.json({
       success: true,
-      data: propertyType
+      data: toApi('PropertyType', propertyType)
     });
   } else {
     res.status(404);
@@ -28,39 +30,40 @@ const getPropertyTypeById = asyncHandler(async (req, res) => {
 
 const createPropertyType = asyncHandler(async (req, res) => {
   const { name, description, category } = req.body;
-  
-  const propertyTypeExists = await PropertyType.findOne({ name });
-  
+
+  const data = prepare('PropertyType', { name, description, category });
+  const propertyTypeExists = await prisma.propertyType.findUnique({ where: { name: data.name } });
+
   if (propertyTypeExists) {
     res.status(400);
     throw new Error('Property type already exists');
   }
-  
-  const propertyType = await PropertyType.create({
-    name,
-    description,
-    category
-  });
-  
+
+  const propertyType = await prisma.propertyType.create({ data });
+
   res.status(201).json({
     success: true,
-    data: propertyType
+    data: toApi('PropertyType', propertyType)
   });
 });
 
 const updatePropertyType = asyncHandler(async (req, res) => {
-  const propertyType = await PropertyType.findById(req.params.id);
-  
+  const propertyType = await prisma.propertyType.findUnique({ where: { id: req.params.id } });
+
   if (propertyType) {
-    propertyType.name = req.body.name || propertyType.name;
-    propertyType.description = req.body.description || propertyType.description;
-    propertyType.category = req.body.category || propertyType.category;
-    
-    const updatedPropertyType = await propertyType.save();
-    
+    const changes = {};
+    ['name', 'description', 'category'].forEach((f) => {
+      if (req.body[f]) changes[f] = req.body[f];
+    });
+
+    const updatedPropertyType = await prisma.propertyType.update({
+      where: { id: propertyType.id },
+      data: prepare('PropertyType', changes, { partial: true })
+    });
+
     res.json({
       success: true,
-      data: updatedPropertyType
+      data: toApi('PropertyType', updatedPropertyType)
     });
   } else {
     res.status(404);
@@ -69,10 +72,11 @@ const updatePropertyType = asyncHandler(async (req, res) => {
 });
 
 const deletePropertyType = asyncHandler(async (req, res) => {
-  const propertyType = await PropertyType.findById(req.params.id);
-  
+  const propertyType = await prisma.propertyType.findUnique({ where: { id: req.params.id }, select: { id: true } });
+
   if (propertyType) {
-    await propertyType.deleteOne();
+    // Removes it from leads' configuration lists; the leads themselves stay
+    await prisma.propertyType.delete({ where: { id: propertyType.id } });
     res.json({
       success: true,
       message: 'Property type removed'

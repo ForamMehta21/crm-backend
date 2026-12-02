@@ -13,7 +13,7 @@
  */
 
 const mongoose = require('mongoose');
-const Lead = require('../models/Lead');
+const Lead = require('./models/Lead');
 require('dotenv').config();
 
 // ─── Raw TSV data ─────────────────────────────────────────────────────────────

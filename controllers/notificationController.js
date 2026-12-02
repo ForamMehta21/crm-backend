@@ -1,11 +1,16 @@
 const crypto = require('crypto');
 const asyncHandler = require('express-async-handler');
-const Notification = require('../models/Notification');
-const FollowUpPick = require('../models/FollowUpPick');
+const { prisma } = require('../config/db');
+const { toApi, many } = require('../db/serialize');
+const { LEAD_SUMMARY, ADMIN_NAME } = require('../db/includes');
 const { istDateKey } = require('../utils/dateIST');
 const { runDueJobs, runDailyDigest, runCallReminders } = require('../services/followUpService');
 
-const LEAD_FIELDS = 'fullName phoneNumber email leadStatus nextCallDate assignedTo';
+// notification.leads populated with 'fullName phoneNumber email leadStatus nextCallDate assignedTo'
+const LEADS_POPULATED = {
+  leads: { orderBy: { position: 'asc' }, select: { leadId: true, position: true, lead: LEAD_SUMMARY } },
+};
+const LEADS_IDS = { leads: { orderBy: { position: 'asc' }, select: { leadId: true, position: true } } };
 
 // GET /api/notifications?limit=20&page=1&unread=true
 const getNotifications = asyncHandler(async (req, res) => {
@@ -16,55 +21,57 @@ const getNotifications = asyncHandler(async (req, res) => {
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
   const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
 
-  const query = { recipient: req.admin._id };
-  if (req.query.unread === 'true') query.read = false;
+  const where = { recipientId: req.admin.id };
+  if (req.query.unread === 'true') where.read = false;
 
   const [data, total, unreadCount] = await Promise.all([
-    Notification.find(query)
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .populate({ path: 'leads', select: LEAD_FIELDS, populate: { path: 'assignedTo', select: 'name' } }),
-    Notification.countDocuments(query),
-    Notification.countDocuments({ recipient: req.admin._id, read: false }),
+    prisma.notification.findMany({
+      where,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      skip: (page - 1) * limit,
+      take: limit,
+      include: LEADS_POPULATED,
+    }),
+    prisma.notification.count({ where }),
+    prisma.notification.count({ where: { recipientId: req.admin.id, read: false } }),
   ]);
 
-  res.json({ success: true, data, total, page, pages: Math.ceil(total / limit), unreadCount });
+  res.json({ success: true, data: many('Notification', data), total, page, pages: Math.ceil(total / limit), unreadCount });
 });
 
 // PATCH /api/notifications/:id/read
 const markRead = asyncHandler(async (req, res) => {
-  const notification = await Notification.findOneAndUpdate(
-    { _id: req.params.id, recipient: req.admin._id },
-    { read: true, readAt: new Date() },
-    { new: true },
-  );
-  if (!notification) {
+  const { count } = await prisma.notification.updateMany({
+    where: { id: req.params.id, recipientId: req.admin.id },
+    data: { read: true, readAt: new Date() },
+  });
+  if (count === 0) {
     res.status(404);
     throw new Error('Notification not found');
   }
-  res.json({ success: true, data: notification });
+  const notification = await prisma.notification.findUnique({ where: { id: req.params.id }, include: LEADS_IDS });
+  res.json({ success: true, data: toApi('Notification', notification) });
 });
 
 // PATCH /api/notifications/read-all
 const markAllRead = asyncHandler(async (req, res) => {
-  const result = await Notification.updateMany(
-    { recipient: req.admin._id, read: false },
-    { read: true, readAt: new Date() },
-  );
-  res.json({ success: true, updated: result.modifiedCount });
+  const result = await prisma.notification.updateMany({
+    where: { recipientId: req.admin.id, read: false },
+    data: { read: true, readAt: new Date() },
+  });
+  res.json({ success: true, updated: result.count });
 });
 
 // GET /api/notifications/followups/today — today's random follow-up leads (admins only)
 const getTodayFollowUps = asyncHandler(async (req, res) => {
   const dateKey = istDateKey();
-  const picks = await FollowUpPick.find({ dateKey })
-    .sort({ createdAt: 1 })
-    .populate({ path: 'lead', select: LEAD_FIELDS, populate: { path: 'assignedTo', select: 'name' } })
-    .populate('doneBy', 'name');
+  const picks = await prisma.followUpPick.findMany({
+    where: { dateKey },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    include: { lead: LEAD_SUMMARY, doneBy: ADMIN_NAME },
+  });
 
-  // A lead deleted after it was picked leaves an empty pick behind
-  const data = picks.filter((p) => p.lead);
+  const data = many('FollowUpPick', picks).filter((p) => p.lead);
   res.json({
     success: true,
     dateKey,
@@ -77,25 +84,28 @@ const getTodayFollowUps = asyncHandler(async (req, res) => {
 // PATCH /api/notifications/followups/:id — body { done: true|false }
 const setFollowUpDone = asyncHandler(async (req, res) => {
   const done = req.body.done !== false;
-  const pick = await FollowUpPick.findByIdAndUpdate(
-    req.params.id,
-    done
-      ? { done: true, doneAt: new Date(), doneBy: req.admin._id }
-      : { done: false, doneAt: null, doneBy: null },
-    { new: true },
-  ).populate('doneBy', 'name');
+  const existing = await prisma.followUpPick.findUnique({ where: { id: req.params.id }, select: { id: true } });
 
-  if (!pick) {
+  if (!existing) {
     res.status(404);
     throw new Error('Follow-up not found');
   }
-  res.json({ success: true, data: pick });
+
+  const pick = await prisma.followUpPick.update({
+    where: { id: existing.id },
+    data: done
+      ? { done: true, doneAt: new Date(), doneById: req.admin.id }
+      : { done: false, doneAt: null, doneById: null },
+    include: { doneBy: ADMIN_NAME },
+  });
+  res.json({ success: true, data: toApi('FollowUpPick', pick) });
 });
 
 // POST /api/notifications/run-now — admin: run today's digest now (even before 08:00) and check reminders
 const runNow = asyncHandler(async (req, res) => {
-  const digest = await runDailyDigest({ force: true });
-  const reminders = await runCallReminders();
+  // A business admin runs it for their business; the super admin for the selected one, or all
+  const digest = await runDailyDigest({ force: true, tenantId: req.tenantId });
+  const reminders = await runCallReminders({ tenantId: req.tenantId });
   res.json({ success: true, digest, reminders });
 });
 
